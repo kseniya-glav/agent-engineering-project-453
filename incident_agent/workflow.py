@@ -1,0 +1,139 @@
+"""Workflow orchestration for phase=investigate."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from .models import (
+    Config,
+    GithubConfig,
+    ModelConfig,
+    Repository,
+    SdkEvent,
+    incident_key,
+)
+from .scripted_model import ScriptedModel
+
+
+def resolve_model(model_config: ModelConfig):
+    if model_config.provider == "scripted":
+        return ScriptedModel(model_config.replies or [])
+    from agents import OpenAIChatCompletionsModel, OpenAIResponsesModel
+    from openai import AsyncOpenAI
+
+    client = AsyncOpenAI(
+        api_key=os.environ.get("MODEL_API_KEY") or os.environ.get("OPENAI_API_KEY", ""),
+        base_url=model_config.baseUrl or os.environ.get("MODEL_BASE_URL"),
+    )
+    cls = (
+        OpenAIChatCompletionsModel
+        if model_config.provider == "compatible"
+        or os.environ.get("MODEL_API") == "chat_completions"
+        else OpenAIResponsesModel
+    )
+    return cls(model=model_config.id or "gpt-4o-mini", openai_client=client)
+
+
+def _github_headers() -> dict[str, str]:
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GH_PAT", "")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def find_issue_by_key(github: GithubConfig, key: str) -> dict[str, Any] | None:
+    api_base = (github.apiBase or "https://api.github.com").rstrip("/")
+    url = f"{api_base}/repos/{github.repository}/issues?state=open&per_page=100"
+    resp = httpx.get(url, headers=_github_headers(), timeout=30)
+    if resp.status_code >= 400:
+        return None
+    for issue in resp.json():
+        if issue.get("pull_request"):
+            continue
+        if f"`{key}`" in (issue.get("body") or ""):
+            return issue
+    return None
+
+
+def publish_issue(github: GithubConfig, key: str, title: str, body: str) -> dict[str, Any]:
+    if (
+        "/" not in github.repository
+        or github.repository.lower() == "hexlet-components/incident-lab"
+    ):
+        return {"error": "GITHUB_TARGET_DENIED"}
+    api_base = (github.apiBase or "https://api.github.com").rstrip("/")
+    existing = find_issue_by_key(github, key)
+    if existing is not None:
+        return {"issueUrl": existing.get("html_url", ""), "issueNumber": existing.get("number")}
+    url = f"{api_base}/repos/{github.repository}/issues"
+    resp = httpx.post(
+        url, headers=_github_headers(), json={"title": title, "body": body}, timeout=30
+    )
+    if resp.status_code in (401, 403, 404):
+        return {"error": "GITHUB_TARGET_DENIED", "detail": resp.text}
+    if resp.status_code >= 400:
+        return {"error": "GITHUB_ERROR", "detail": resp.text}
+    data = resp.json()
+    return {
+        "issueUrl": data.get("html_url", ""),
+        "issueNumber": data.get("number"),
+    }
+
+
+def run_workflow(
+    repository: Repository,
+    event: SdkEvent,
+    model: ModelConfig,
+    config: dict[str, Any] | None = None,
+    github: GithubConfig | None = None,
+    phase: str = "repair",
+) -> dict[str, Any]:
+    from .agent import run_investigation
+    from .workspace import Workspace, WorkspaceError
+
+    cfg = Config.model_validate(config or {})
+    var_dir = Path("var")
+    try:
+        workspace = Workspace.from_repository(repository, event, var_dir)
+    except WorkspaceError as exc:
+        return {"error": exc.code, "detail": exc.detail}
+
+    key = incident_key(event)
+    try:
+        investigation = asyncio.run(
+            run_investigation(event, str(workspace.root), cfg, resolve_model(model))
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"error": "INVESTIGATION_FAILED", "detail": str(exc)}
+
+    result: dict[str, Any] = {
+        "mode": "mock" if model.provider == "scripted" else "live",
+        "incidentKey": key,
+        "baseSha": workspace.base_sha,
+        "investigation": investigation,
+    }
+
+    if phase == "investigate":
+        if github is None:
+            result["stop"] = "INVESTIGATED"
+            return result
+        report = investigation.get("report") or {}
+        title = report.get("title") or f"Incident {key}"
+        facts = report.get("facts") or []
+        body_lines = [f"Incident key: `{key}`", "", "## Facts"]
+        for fact in facts:
+            body_lines.append(f"- {fact.get('claim')} ({', '.join(fact.get('refs', []))})")
+        result["publication"] = publish_issue(github, key, title, "\n".join(body_lines))
+        result["stop"] = (
+            result["publication"]["error"] if "error" in result["publication"] else "ISSUE_OPENED"
+        )
+        return result
+
+    result["stop"] = "REPAIR_NOT_IMPLEMENTED"
+    return result

@@ -1,0 +1,251 @@
+"""Investigation agent built on OpenAI Agents SDK."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from agents import (
+    Agent,
+    Runner,
+    function_tool,
+)
+from pydantic import BaseModel, Field
+
+from .models import (
+    Config,
+    Evidence,
+    SdkEvent,
+    event_evidence,
+    incident_key,
+    is_readable_path,
+)
+
+
+class Fact(BaseModel):
+    claim: str
+    refs: list[str]
+
+
+class Hypothesis(BaseModel):
+    claim: str
+    refs: list[str]
+    check: str
+
+
+class Report(BaseModel):
+    incidentKey: str
+    title: str
+    facts: list[Fact]
+    hypotheses: list[Hypothesis]
+    questions: list[str]
+    action: str
+    decision: str = "repair"
+
+
+class InvestigationResult(BaseModel):
+    report: Report | None = None
+    validationErrors: list[str] = Field(default_factory=list)
+
+
+class Trace:
+    def __init__(self) -> None:
+        self.items: list[dict[str, Any]] = []
+        self.tool_calls = 0
+        self.tool_attempts = 0
+        self.budget_exceeded = False
+        self.evidence: list[Evidence] = []
+
+    def add(self, name: str, args: dict, result: Any) -> None:
+        self.items.append({"name": name, "args": args, "result": result})
+        self.tool_attempts += 1
+
+
+def source_evidence_id(path: str, from_line: int, to_line: int, lines: list[str]) -> str:
+    digest = hashlib.sha1("\n".join(lines).encode("utf-8")).hexdigest()[:12]
+    return f"source:{path}:{from_line}-{to_line}:{digest}"
+
+
+def build_investigator(
+    event: SdkEvent,
+    workspace_root: str,
+    config: Config,
+    trace: Trace,
+) -> tuple[Agent, list[Evidence]]:
+    evidence_store: list[Evidence] = [event_evidence(event)]
+    max_output = config.outputBytes
+
+    @function_tool
+    def read_event() -> str:
+        """Read the selected application error event with its tags and stacktrace."""
+        if trace.tool_attempts >= config.maxToolCalls:
+            trace.budget_exceeded = True
+            result = {"ok": False, "error": "TOOL_BUDGET"}
+            trace.add("read_event", {}, result)
+            return json.dumps(result)
+        result = {
+            "ok": True,
+            "data": event.model_dump(),
+            "evidence": [event_evidence(event).model_dump()],
+        }
+        trace.add("read_event", {}, result)
+        return json.dumps(result, ensure_ascii=False)
+
+    @function_tool
+    def read_file(path: str, from_line: int = 1, to_line: int = 80) -> str:
+        """Read a file range from the application copy. Lines are 1-based, both inclusive."""
+        if trace.tool_attempts >= config.maxToolCalls:
+            trace.budget_exceeded = True
+            result = {"ok": False, "error": "TOOL_BUDGET"}
+            trace.add("read_file", {"path": path, "from": from_line, "to": to_line}, result)
+            return json.dumps(result)
+        if not is_readable_path(path):
+            result: dict[str, Any] = {"ok": False, "error": "PATH_DENIED"}
+            trace.add("read_file", {"path": path, "from": from_line, "to": to_line}, result)
+            return json.dumps(result)
+        if to_line - from_line >= 80:
+            result = {"ok": False, "error": "LINE_LIMIT"}
+            trace.add("read_file", {"path": path, "from": from_line, "to": to_line}, result)
+            return json.dumps(result)
+        from .workspace import Workspace, WorkspaceError
+
+        ws = Workspace.__new__(Workspace)
+        ws.root = __import__("pathlib").Path(workspace_root)
+        try:
+            lines = ws.read_file(path, from_line, to_line)
+        except WorkspaceError as exc:
+            result = {"ok": False, "error": exc.code}
+            trace.add("read_file", {"path": path, "from": from_line, "to": to_line}, result)
+            return json.dumps(result)
+        if not lines:
+            lines = ["(empty)"]
+        payload = {"ok": True, "data": {"path": path, "from": from_line, "lines": lines}}
+        encoded = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        if encoded > max_output:
+            result = {
+                "ok": False,
+                "error": "OUTPUT_LIMIT: request a narrower range",
+                "truncated": True,
+            }
+            trace.add("read_file", {"path": path, "from": from_line, "to": to_line}, result)
+            return json.dumps(result)
+        ev = Evidence(
+            id=source_evidence_id(path, from_line, to_line, lines),
+            kind="source",
+            value={"path": path, "from": from_line, "lines": lines},
+        )
+        evidence_store.append(ev)
+        result = {"ok": True, "data": ev.value, "evidence": [ev.model_dump()]}
+        trace.add("read_file", {"path": path, "from": from_line, "to": to_line}, result)
+        return json.dumps(result, ensure_ascii=False)
+
+    instructions = (
+        "You investigate one application error. "
+        "First call read_event, then read the source files mentioned in the stacktrace "
+        "with read_file. Finally answer with the investigation report.\n"
+        f"The incident key is fixed: {incident_key(event)}. Use it in the report.\n"
+        "Every fact must reference evidence ids you actually received: the event id as "
+        f"event:{event.event_id} and source ids like source:PATH:FROM-TO:HASH returned by tools.\n"
+        "Report fields: incidentKey, title (<=200 chars), facts [{claim, refs}], "
+        "hypotheses [{claim, refs, check}], questions, action, decision=repair."
+    )
+    if config.system:
+        instructions = f"{config.system}\n\n{instructions}"
+
+    agent = Agent(
+        name="incident-investigator",
+        instructions=instructions,
+        tools=[read_event, read_file],
+        output_type=Report,
+    )
+    return agent, evidence_store
+
+
+def validate_report(
+    report: Report | None,
+    known_evidence: list[Evidence],
+    expected_key: str,
+    require_source: bool = True,
+) -> list[str]:
+    known_ids = {e.id for e in known_evidence}
+    if report is None:
+        return ["EMPTY_MODEL_REPLY"]
+    if (
+        not report.incidentKey
+        or not report.title
+        or len(report.title) > 200
+        or report.decision not in ("repair", "needs_context")
+        or not report.facts
+        or not report.hypotheses
+    ):
+        return ["INVALID_REPORT"]
+    refs = [r for f in report.facts for r in f.refs]
+    refs += [r for h in report.hypotheses for r in h.refs]
+    if any(not f.claim or not f.refs for f in report.facts):
+        return ["UNKNOWN_EVIDENCE"]
+    if any(not h.claim or not h.refs for h in report.hypotheses):
+        return ["UNKNOWN_EVIDENCE"]
+    if any(r not in known_ids for r in refs):
+        return ["UNKNOWN_EVIDENCE"]
+    if report.incidentKey != expected_key:
+        return ["INVALID_REPORT"]
+    if not any(f.refs for f in report.facts if any(r.startswith("event:") for r in f.refs)):
+        return ["EVENT_EVIDENCE_REQUIRED"]
+    if require_source:
+        source_ids = [e.id for e in known_evidence if e.kind == "source"]
+        if not source_ids or not any(r in source_ids for r in refs):
+            return ["SOURCE_EVIDENCE_REQUIRED"]
+    return []
+
+
+async def run_investigation(
+    event: SdkEvent,
+    workspace_root: str,
+    config: Config,
+    model: Any = None,
+) -> dict:
+    trace = Trace()
+    agent, evidence_store = build_investigator(event, workspace_root, config, trace)
+    if model is not None:
+        agent = agent.clone(model=model)
+    from agents import RunConfig
+
+    run_config = RunConfig(tracing_disabled=True)
+    key = incident_key(event)
+    report: Report | None = None
+    validation_errors: list[str] = []
+    model_calls = 0
+    stop = "COMPLETE"
+    try:
+        result = await Runner.run(
+            agent,
+            input="Investigate the error and produce the report.",
+            run_config=run_config,
+            max_turns=config.maxTurns,
+        )
+        model_calls += 1
+        report = result.final_output
+    except Exception as exc:  # noqa: BLE001 — SDK errors surface as stop reasons
+        if "EMPTY_MODEL_REPLY" in str(exc):
+            stop = "EMPTY_MODEL_REPLY"
+        elif "Max turns" in str(exc) or "max turns" in str(exc):
+            stop = "TURN_BUDGET"
+        else:
+            stop = f"MODEL_ERROR: {exc}"
+    if trace.budget_exceeded:
+        stop = "TOOL_BUDGET"
+    if report is not None and stop == "COMPLETE":
+        validation_errors = validate_report(report, evidence_store, key)
+    return {
+        "stop": stop,
+        "report": report.model_dump() if report else None,
+        "validationErrors": validation_errors,
+        "evidence": [e.model_dump() for e in evidence_store],
+        "trace": trace.items,
+        "calls": trace.tool_attempts,
+        "turns": model_calls,
+        "inputTokens": None,
+        "outputTokens": None,
+        "incidentKey": key,
+    }
