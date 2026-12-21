@@ -227,14 +227,23 @@ def build_investigator(
             result = {"ok": False, "error": "TOOL_DENIED"}
             trace.add("run_checks", {}, result)
             return json.dumps(result)
-        from .workspace import Workspace
+        from .workspace import Workspace, WorkspaceError
 
         ws = Workspace.__new__(Workspace)
         ws.root = __import__("pathlib").Path(workspace_root)
-        code, output = ws.run_app_command(["make", "test"], timeout_s=300)
-        if code == 0:
-            code, lint_output = ws.run_app_command(["make", "lint"], timeout_s=300)
-            output = output + "\n" + lint_output
+        try:
+            code, output = ws.run_app_command(["make", "test"], timeout_s=300)
+            if code == 0:
+                code, lint_output = ws.run_app_command(["make", "lint"], timeout_s=300)
+                output = output + "\n" + lint_output
+        except WorkspaceError as exc:
+            result = {"ok": False, "error": exc.code}
+            trace.add("run_checks", {}, result)
+            return json.dumps(result)
+        except FileNotFoundError:
+            result = {"ok": False, "error": "APPLICATION_SETUP_FAILED"}
+            trace.add("run_checks", {}, result)
+            return json.dumps(result)
         result = {"ok": True, "data": {"passed": code == 0, "output": output[-6000:]}}
         trace.add("run_checks", {}, result)
         return json.dumps(result, ensure_ascii=False)

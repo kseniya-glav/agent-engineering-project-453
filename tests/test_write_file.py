@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+
 from pathlib import Path
 
 from incident_agent.agent import run_investigation
@@ -131,8 +134,6 @@ async def test_run_checks_denied_in_investigate_phase(tmp_path: Path):
 
 
 async def test_run_checks_failing_test(tmp_path: Path):
-    import subprocess
-
     app = tmp_path / "app2"
     (app / "tests").mkdir(parents=True)
     (app / "Makefile").write_text("test:\n\t@exit 1\nlint:\n\t@true\n")
@@ -147,6 +148,11 @@ async def test_run_checks_failing_test(tmp_path: Path):
         ]
     )
     result = await run_investigation(EVENT, str(app), Config(maxTurns=2), model, writable=True)
-    data = result["trace"][0]["result"]["data"]
+    tool_result = result["trace"][0]["result"]
+    if shutil.which("pnpm") is None:
+        # CI: dependency install cannot even start; error must be contained in the tool result
+        assert tool_result == {"ok": False, "error": "APPLICATION_SETUP_FAILED"}
+        return
+    data = tool_result["data"]
     assert data["passed"] is False
     assert data["output"]
