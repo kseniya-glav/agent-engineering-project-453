@@ -24,4 +24,6 @@ RUN make -n start >/dev/null && uv run python -c "import incident_agent.http" &&
 
 EXPOSE 8080
 
+HEALTHCHECK --interval=5s --timeout=3s --start-period=15s --retries=12 CMD curl -f http://localhost:${PORT:-8080}/health || exit 1
+
 CMD ["make", "start"]
