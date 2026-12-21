@@ -7,11 +7,22 @@ import os
 import urllib.request
 
 import httpx
+import pytest
 
 from incident_agent.models import GithubConfig
 from incident_agent.workflow import publish_issue
 
 FAKE = "http://127.0.0.1:8090"
+
+
+def _fake_up() -> bool:
+    try:
+        return httpx.get(f"{FAKE}/__control/state", timeout=3).is_success
+    except Exception:  # noqa: BLE001
+        return False
+
+
+pytestmark = pytest.mark.skipif(not _fake_up(), reason="fake GitHub double is not running")
 
 
 def _control(method: str, path: str, payload: dict | None = None):
@@ -38,10 +49,6 @@ def _issue_count() -> int:
 
 
 def test_lost_response_recovers_issue_link():
-    if not httpx.get(f"{FAKE}/__control/state", timeout=5).is_success:
-        import pytest
-
-        pytest.skip("fake GitHub double is not running")
     github = GithubConfig(repository="kseniya-glav/incident-lab", apiBase=FAKE)
     key = f"recovery-key-{os.getpid()}"
     # arm the fault: next POST /issues writes but answers 502
