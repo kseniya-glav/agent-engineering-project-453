@@ -70,6 +70,7 @@ class GithubConfig(BaseModel):
     repository: str
     base: str = "main"
     apiBase: str | None = None
+    ciTimeoutMs: int = 300_000
 
 
 class Config(BaseModel):

@@ -23,6 +23,10 @@ class StateInputMismatch(Exception):
     pass
 
 
+class StatePrRequired(Exception):
+    pass
+
+
 def load_state(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None

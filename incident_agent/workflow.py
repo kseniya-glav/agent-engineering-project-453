@@ -107,8 +107,48 @@ def run_workflow(
     dryRun: bool = False,
 ) -> dict[str, Any]:
     from .agent import run_investigation
+    from .publish import fetch_ci_status
     from .state import StateInputMismatch, check_identity, load_state, save_state
     from .workspace import Workspace, WorkspaceError
+
+    if phase == "ci":
+        if not statePath:
+            return {"error": "STATE_PR_REQUIRED"}
+        state_path = Path(statePath)
+        try:
+            state = load_state(state_path)
+            check_identity(
+                state,
+                github.repository if github else None,
+                incident_key(event),
+                event.release,
+            )
+        except StateInputMismatch:
+            return {"error": "STATE_INPUT_MISMATCH"}
+        publication = (state or {}).get("publication") or {}
+        commit_sha = publication.get("commitSha")
+        if not commit_sha:
+            return {"error": "STATE_PR_REQUIRED"}
+        ci = fetch_ci_status(github, commit_sha)
+        publication = {**publication, **ci}
+        stop = {"success": "PR_OPENED", "failure": "CI_FAILED"}.get(ci["ciStatus"], "CI_PENDING")
+        save_state(
+            state_path,
+            {
+                "repository": github.repository if github else None,
+                "ref": event.release,
+                "incidentKey": incident_key(event),
+                "release": event.release,
+                "phase": "ci",
+                "publication": publication,
+            },
+        )
+        return {
+            "mode": "mock" if model.provider == "scripted" else "live",
+            "incidentKey": incident_key(event),
+            "publication": publication,
+            "stop": stop,
+        }
 
     cfg = Config.model_validate(config or {})
     var_dir = Path("var")
@@ -283,9 +323,26 @@ def run_workflow(
             return result
         result["verification"] = verification
         if verification["passed"]:
-            result["stop"] = "VERIFIED_LOCAL"
-            result["repair"]["attempts"] = repair_attempts
-            return result
+            if dryRun:
+                result["stop"] = "DRY_RUN"
+                result["repair"]["attempts"] = repair_attempts
+                return result
+            if github is None:
+                result["stop"] = "VERIFIED_LOCAL"
+                result["repair"]["attempts"] = repair_attempts
+                return result
+            return _publish_and_ci(
+                result,
+                github,
+                workspace,
+                event,
+                key,
+                investigation,
+                repair_attempts,
+                state_path,
+                state,
+                persist,
+            )
         if len(repair_attempts) >= max_attempts:
             result["stop"] = "VERIFICATION_FAILED"
             result["repair"]["attempts"] = repair_attempts
@@ -300,4 +357,81 @@ def run_workflow(
 
     result["stop"] = "CHECKS_FAILED"
     result["repair"]["attempts"] = repair_attempts
+    return result
+
+
+def _publish_and_ci(
+    result: dict[str, Any],
+    github: GithubConfig,
+    workspace: Any,
+    event: SdkEvent,
+    key: str,
+    investigation: dict[str, Any],
+    repair_attempts: list[dict[str, Any]],
+    state_path: Path | None,
+    state: dict[str, Any] | None,
+    persist,
+) -> dict[str, Any]:
+    """Publish the verified tree to GitHub and collect the CI result."""
+    from .publish import publish_fix, verified_tree_sha, local_commit_sha, wait_for_ci
+
+    # Issue must exist before the PR body references it: reuse the investigation
+    # issue or create one now (find-first keeps repeats idempotent).
+    report = investigation.get("report") or {}
+    issue = result.get("publication") or {}
+    if not issue.get("issueNumber"):
+        title = report.get("title") or f"Incident {key}"
+        facts = report.get("facts") or []
+        body_lines = [f"Incident key: `{key}`", "", "## Facts"]
+        for fact in facts:
+            body_lines.append(f"- {fact.get('claim')} ({', '.join(fact.get('refs', []))})")
+        issue = publish_issue(github, key, title, "\n".join(body_lines))
+        if "error" in issue:
+            result["stop"] = issue["error"]
+            result["repair"] = {"attempts": repair_attempts}
+            result["publication"] = issue
+            return result
+        result["publication"] = issue
+        persist("repair", issue)
+
+    from .publish import PublishError
+
+    branch = f"fix/{key[:12]}"
+    try:
+        publication = publish_fix(
+            github=github,
+            workspace=workspace,
+            branch=branch,
+            issue_number=int(issue["issueNumber"]),
+            title=f"Fix {key}",
+            reason=report.get("action") or "Fixes the investigated incident.",
+            behavior="See the diff: the failing scenario now returns correct results.",
+            regression="The new regression test in tests/ fails on the base revision "
+            "and passes on the candidate.",
+            checks="make test, make lint and the independent scenario check pass "
+            "on the verified local commit.",
+            base_sha=result["baseSha"],
+            tree_sha=verified_tree_sha(workspace),
+            local_commit_sha=local_commit_sha(workspace),
+        )
+    except PublishError as exc:
+        result["stop"] = exc.code
+        result["repair"] = {"attempts": repair_attempts}
+        result["publication"] = {"error": exc.code, "detail": exc.detail}
+        persist("repair", result["publication"])
+        return result
+    result["publication"] = {**issue, **publication}
+    persist("repair", result["publication"])
+
+    commit_sha = publication["commitSha"]
+    ci = wait_for_ci(github, commit_sha, github.ciTimeoutMs)
+    result["publication"]["ciStatus"] = ci["ciStatus"]
+    result["publication"]["ciUrl"] = ci.get("ciUrl")
+    if ci["ciStatus"] == "success":
+        result["stop"] = "PR_OPENED"
+    elif ci["ciStatus"] == "failure":
+        result["stop"] = "CI_FAILED"
+    else:
+        result["stop"] = "CI_PENDING"
+    persist("repair", result["publication"])
     return result
