@@ -25,6 +25,8 @@ def main() -> int:
     input_path = Path(sys.argv[2])
     payload = json.loads(input_path.read_text(encoding="utf-8"))
     phase = "investigate" if "--phase" in sys.argv else payload.get("phase", "repair")
+    if "--phase" in sys.argv:
+        phase = sys.argv[sys.argv.index("--phase") + 1]
     state_path = None
     if "--state-path" in sys.argv:
         state_path = sys.argv[sys.argv.index("--state-path") + 1]

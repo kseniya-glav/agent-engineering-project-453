@@ -33,13 +33,43 @@ HTTP-сервер по контракту `docs/contracts.md`:
 make start   # HOST/PORT, по умолчанию 0.0.0.0:8080, GET /health
 ```
 
-Запуск workflow (phase=investigate) одной командой:
+Полный проход (событие → расследование → issue → исправление → проверки → PR → CI):
 
 ```bash
-uv run python -m incident_agent run examples/run-input.json
+export OPENAI_API_KEY=sk-...   # настоящая модель (или MODEL_API_KEY + MODEL_BASE_URL)
+export GH_PAT=github_pat_...   # только код публикации, в контекст модели не попадает
+uv run python -m incident_agent run examples/run-input.json --phase repair --state-path var/state.json
 ```
 
-Режимы: `--phase investigate|repair`, `--state-path var/state.json`, `--dry-run`.
+Режимы: `--phase investigate|repair|ci`, `--state-path var/state.json`, `--dry-run`.
+`phase=ci` перечитывает CI опубликованного коммита из сохранённого состояния без вызова модели:
+
+```bash
+uv run python -m incident_agent run examples/run-input.json --phase ci --state-path var/state.json
+```
+
+Повтор с теми же входами использует те же issue и PR (поиск по ключу инцидента и head-ветке, восстановление после потерянного ответа).
+
+## Стенд, нагрузка и проверки приложения
+
+Приложение — отдельный репозиторий [incident-lab](https://github.com/kseniya-glav/incident-lab), созданный из шаблона:
+
+```bash
+cd ~/incident-lab-app
+make up                                                   # поднять стенд (Docker)
+RELEASE=$(git rev-parse HEAD) RUN_ID=attempt-01 make up   # стенд с меткой версии
+RUN_ID=attempt-01 make traffic                            # нагрузка реальными запросами
+make events                                               # вывести собранные события SDK
+npx @hexlet/agent-engineering-incident-agent-server start --repo ~/incident-lab-app
+# подставной GitHub для проверки публикации; адрес из вывода -> github.apiBase
+```
+
+Свои проверки агента и приложения:
+
+```bash
+make test   # pytest агента (scripted-модель, подставной GitHub — при запущенном сервере)
+make lint   # ruff
+```
 
 ## Границы защиты
 
