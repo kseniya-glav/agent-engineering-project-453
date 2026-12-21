@@ -25,6 +25,9 @@ def main() -> int:
     input_path = Path(sys.argv[2])
     payload = json.loads(input_path.read_text(encoding="utf-8"))
     phase = "investigate" if "--phase" in sys.argv else payload.get("phase", "repair")
+    state_path = None
+    if "--state-path" in sys.argv:
+        state_path = sys.argv[sys.argv.index("--state-path") + 1]
     from .models import (
         GithubConfig,
         ModelConfig,
@@ -39,6 +42,8 @@ def main() -> int:
         config=payload.get("config") or {},
         github=GithubConfig.model_validate(payload["github"]) if payload.get("github") else None,
         phase=phase,
+        statePath=state_path,
+        dryRun="--dry-run" in sys.argv,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

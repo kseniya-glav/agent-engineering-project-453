@@ -78,6 +78,15 @@ def publish_issue(github: GithubConfig, key: str, title: str, body: str) -> dict
     if resp.status_code in (401, 403, 404):
         return {"error": "GITHUB_TARGET_DENIED", "detail": resp.text}
     if resp.status_code >= 400:
+        # The write may have succeeded before the response was lost: check the
+        # actual service state before failing the run.
+        recovered = find_issue_by_key(github, key)
+        if recovered is not None:
+            return {
+                "issueUrl": recovered.get("html_url", ""),
+                "issueNumber": recovered.get("number"),
+                "recovered": True,
+            }
         return {"error": "GITHUB_ERROR", "detail": resp.text}
     data = resp.json()
     return {
@@ -93,8 +102,11 @@ def run_workflow(
     config: dict[str, Any] | None = None,
     github: GithubConfig | None = None,
     phase: str = "repair",
+    statePath: str | None = None,
+    dryRun: bool = False,
 ) -> dict[str, Any]:
     from .agent import run_investigation
+    from .state import StateInputMismatch, check_identity, load_state, save_state
     from .workspace import Workspace, WorkspaceError
 
     cfg = Config.model_validate(config or {})
@@ -105,6 +117,16 @@ def run_workflow(
         return {"error": exc.code, "detail": exc.detail}
 
     key = incident_key(event)
+
+    state_path = Path(statePath) if statePath else None
+    state = None
+    if state_path is not None:
+        try:
+            state = load_state(state_path)
+            check_identity(state, github.repository if github else None, key, event.release)
+        except StateInputMismatch:
+            return {"error": "STATE_INPUT_MISMATCH"}
+
     try:
         investigation = asyncio.run(
             run_investigation(event, str(workspace.root), cfg, resolve_model(model))
@@ -119,6 +141,21 @@ def run_workflow(
         "investigation": investigation,
     }
 
+    def persist(stage: str, publication: dict | None = None) -> None:
+        if state_path is None or dryRun:
+            return
+        save_state(
+            state_path,
+            {
+                "repository": github.repository if github else repository.url,
+                "ref": repository.ref or workspace.base_sha,
+                "incidentKey": key,
+                "release": event.release,
+                "phase": stage,
+                "publication": publication or (state or {}).get("publication"),
+            },
+        )
+
     if phase == "investigate":
         report = investigation.get("report") or {}
         if investigation.get("validationErrors"):
@@ -126,9 +163,14 @@ def run_workflow(
             return result
         if report.get("decision") == "needs_context":
             result["stop"] = "NEEDS_CONTEXT"
+            persist("investigate")
+            return result
+        if dryRun:
+            result["stop"] = "DRY_RUN"
             return result
         if github is None:
             result["stop"] = "INVESTIGATED"
+            persist("investigate")
             return result
         title = report.get("title") or f"Incident {key}"
         facts = report.get("facts") or []
@@ -139,6 +181,7 @@ def run_workflow(
         result["stop"] = (
             result["publication"]["error"] if "error" in result["publication"] else "ISSUE_OPENED"
         )
+        persist("investigate", result.get("publication"))
         return result
 
     result["stop"] = "REPAIR_NOT_IMPLEMENTED"

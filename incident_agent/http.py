@@ -54,6 +54,8 @@ async def check(request: Request) -> dict:
                 if input_data.get("github")
                 else None,
                 phase=input_data.get("phase") or "repair",
+                statePath=input_data.get("statePath"),
+                dryRun=bool(input_data.get("dryRun")),
             )
     except Exception as exc:  # noqa: BLE001 — contract: errors are strings in response
         return {"error": str(exc) or "INTERNAL_ERROR"}
