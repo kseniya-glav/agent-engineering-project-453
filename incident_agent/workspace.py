@@ -38,7 +38,7 @@ class Workspace:
 
     @classmethod
     def from_repository(
-        cls, repository: Repository, event: SdkEvent, var_dir: Path, install_deps: bool = True
+        cls, repository: Repository, event: SdkEvent, var_dir: Path, install_deps: bool = False
     ) -> "Workspace":
         var_dir.mkdir(parents=True, exist_ok=True)
         if repository.files is not None:
@@ -50,12 +50,14 @@ class Workspace:
             work = var_dir / "app-clone"
             ws = cls._from_url(repository.url, repository.ref, event, work)
         if install_deps:
-            cls._install_dependencies(work)
+            ws.install_dependencies()
         return ws
 
-    @staticmethod
-    def _install_dependencies(work: Path) -> None:
-        store = os.environ.get("APP_PNPM_STORE") or str(work.parent / "pnpm-store")
+    def install_dependencies(self) -> None:
+        """Set up app dependencies once; needed before running app commands."""
+        if (self.root / "node_modules" / ".pnpm").exists():
+            return
+        store = os.environ.get("APP_PNPM_STORE") or str(self.root.parent / "pnpm-store")
         proc = subprocess.run(
             [
                 "pnpm",
@@ -66,7 +68,7 @@ class Workspace:
                 "--store-dir",
                 store,
             ],
-            cwd=work,
+            cwd=self.root,
             capture_output=True,
             text=True,
             timeout=600,
@@ -152,6 +154,7 @@ class Workspace:
 
     def run_app_command(self, args: list[str], timeout_s: int = 300) -> tuple[int, str]:
         """Run an application command in the copy with a clean env and a hard timeout."""
+        self.install_dependencies()
         try:
             proc = subprocess.run(
                 args,
