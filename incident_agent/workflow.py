@@ -141,6 +141,11 @@ def run_workflow(
         "investigation": investigation,
     }
 
+    def base_tests() -> list[str]:
+        from .agent import existing_test_paths
+
+        return existing_test_paths(str(workspace.root))
+
     def persist(stage: str, publication: dict | None = None) -> None:
         if state_path is None or dryRun:
             return
@@ -184,5 +189,31 @@ def run_workflow(
         persist("investigate", result.get("publication"))
         return result
 
-    result["stop"] = "REPAIR_NOT_IMPLEMENTED"
+    # phase == "repair": investigation evidence is kept, the agent may write files
+    from .regression import check_regression
+
+    base = set(base_tests())
+    try:
+        repair = asyncio.run(
+            run_investigation(event, str(workspace.root), cfg, resolve_model(model), writable=True)
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"error": "REPAIR_FAILED", "detail": str(exc)}
+
+    result["repair"] = repair
+    changed = workspace.changed_files()
+    new_tests = [
+        p
+        for p in changed
+        if p.startswith("tests/") and p not in base and p.endswith((".ts", ".js", ".mjs", ".cjs"))
+    ]
+    if not new_tests:
+        result["stop"] = "REGRESSION_TEST_REQUIRED"
+        return result
+
+    result["regression"] = check_regression(workspace, new_tests)
+    if not result["regression"]["failedOnBase"]:
+        result["stop"] = "REGRESSION_NOT_REPRODUCED"
+        return result
+    result["stop"] = "REPAIR_TEST_ONLY"
     return result

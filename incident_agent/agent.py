@@ -14,8 +14,11 @@ from agents import (
 from pydantic import BaseModel, Field
 
 from .models import (
+    MAX_FILE_BYTES,
+    PROTECTED_PATHS,
     READABLE_FILES,
     READABLE_ROOTS,
+    WRITABLE_ROOTS,
     Config,
     Evidence,
     SdkEvent,
@@ -74,6 +77,7 @@ def build_investigator(
     workspace_root: str,
     config: Config,
     trace: Trace,
+    writable: bool = False,
 ) -> tuple[Agent, list[Evidence]]:
     evidence_store: list[Evidence] = [event_evidence(event)]
     max_output = config.outputBytes
@@ -169,6 +173,72 @@ def build_investigator(
         trace.add("list_files", {}, result)
         return json.dumps(result, ensure_ascii=False)
 
+    @function_tool
+    def write_file(path: str, content: str) -> str:
+        """Write full file content inside src/, public/ or tests/. Existing tests, telemetry and Git/CI files are denied."""
+        if trace.tool_attempts >= config.maxToolCalls:
+            trace.budget_exceeded = True
+            result: dict[str, Any] = {"ok": False, "error": "TOOL_BUDGET"}
+            trace.add("write_file", {"path": path}, result)
+            return json.dumps(result)
+        if not writable:
+            result = {"ok": False, "error": "TOOL_DENIED"}
+            trace.add("write_file", {"path": path}, result)
+            return json.dumps(result)
+        from pathlib import PurePosixPath
+
+        parts = PurePosixPath(path).parts
+        existing_tests = {p for p in existing_test_paths(workspace_root)}
+        if (
+            not parts
+            or parts[0] not in WRITABLE_ROOTS
+            or ".." in parts
+            or path.startswith("/")
+            or path in PROTECTED_PATHS
+            or (parts[0] == "tests" and path in existing_tests)
+            or path.endswith(".yml")
+            or path.endswith(".yaml")
+        ):
+            result = {"ok": False, "error": "PATH_DENIED"}
+            trace.add("write_file", {"path": path}, result)
+            return json.dumps(result)
+        if len(content.encode("utf-8")) > MAX_FILE_BYTES:
+            result = {"ok": False, "error": "PATH_DENIED"}
+            trace.add("write_file", {"path": path}, result)
+            return json.dumps(result)
+        from pathlib import Path
+
+        target = Path(workspace_root) / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        result = {"ok": True, "data": {"written": path}}
+        trace.add("write_file", {"path": path}, result)
+        return json.dumps(result, ensure_ascii=False)
+
+    @function_tool
+    def run_checks() -> str:
+        """Run application tests and linter (make test, make lint) in the working copy."""
+        if trace.tool_attempts >= config.maxToolCalls:
+            trace.budget_exceeded = True
+            result: dict[str, Any] = {"ok": False, "error": "TOOL_BUDGET"}
+            trace.add("run_checks", {}, result)
+            return json.dumps(result)
+        if not writable:
+            result = {"ok": False, "error": "TOOL_DENIED"}
+            trace.add("run_checks", {}, result)
+            return json.dumps(result)
+        from .workspace import Workspace
+
+        ws = Workspace.__new__(Workspace)
+        ws.root = __import__("pathlib").Path(workspace_root)
+        code, output = ws.run_app_command(["make", "test"], timeout_s=300)
+        if code == 0:
+            code, lint_output = ws.run_app_command(["make", "lint"], timeout_s=300)
+            output = output + "\n" + lint_output
+        result = {"ok": True, "data": {"passed": code == 0, "output": output[-6000:]}}
+        trace.add("run_checks", {}, result)
+        return json.dumps(result, ensure_ascii=False)
+
     instructions = (
         "You investigate one application error. "
         "First call read_event, then read the source files mentioned in the stacktrace "
@@ -182,16 +252,34 @@ def build_investigator(
         "If the provided material is not enough to explain the cause, set decision to "
         "needs_context and list what is missing in questions."
     )
+    if writable:
+        instructions += (
+            "\nYou also write a regression test that reproduces the defect on the base "
+            "version: create a new Vitest test in tests/ with write_file. The test must "
+            "check the actual behavior (content of the result), not just HTTP 200. Connect "
+            "the client URL building with the server request handling when relevant."
+        )
     if config.system:
         instructions = f"{config.system}\n\n{instructions}"
+
+    tools: list[Any] = [read_event, read_file, list_files, write_file, run_checks]
 
     agent = Agent(
         name="incident-investigator",
         instructions=instructions,
-        tools=[read_event, read_file, list_files],
+        tools=tools,
         output_type=Report,
     )
     return agent, evidence_store
+
+
+def existing_test_paths(workspace_root: str) -> list[str]:
+    from pathlib import Path
+
+    tests_dir = Path(workspace_root) / "tests"
+    if not tests_dir.is_dir():
+        return []
+    return [p.relative_to(workspace_root).as_posix() for p in tests_dir.rglob("*") if p.is_file()]
 
 
 def validate_report(
@@ -236,9 +324,10 @@ async def run_investigation(
     workspace_root: str,
     config: Config,
     model: Any = None,
+    writable: bool = False,
 ) -> dict:
     trace = Trace()
-    agent, evidence_store = build_investigator(event, workspace_root, config, trace)
+    agent, evidence_store = build_investigator(event, workspace_root, config, trace, writable)
     if model is not None:
         agent = agent.clone(model=model)
     from agents import RunConfig

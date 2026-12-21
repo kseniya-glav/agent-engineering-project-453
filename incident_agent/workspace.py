@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
 from .models import Repository, SdkEvent
 
 FORBIDDEN_MARKERS = (".git", "node_modules", ".env")
+
+
+def _app_env() -> dict[str, str]:
+    """Clean environment for application commands: no model keys, no GitHub token."""
+    keep = {"PATH", "HOME", "LANG", "LC_ALL", "SHELL", "TMPDIR", "APP_PNPM_STORE"}
+    return {k: v for k, v in os.environ.items() if k in keep}
 
 
 class WorkspaceError(Exception):
@@ -30,15 +37,44 @@ class Workspace:
         self.base_sha = _run_git(["rev-parse", "HEAD"], root)
 
     @classmethod
-    def from_repository(cls, repository: Repository, event: SdkEvent, var_dir: Path) -> "Workspace":
+    def from_repository(
+        cls, repository: Repository, event: SdkEvent, var_dir: Path, install_deps: bool = True
+    ) -> "Workspace":
         var_dir.mkdir(parents=True, exist_ok=True)
         if repository.files is not None:
             work = var_dir / "app-copy"
-            return cls._from_files(repository.files, event, work)
-        if not repository.url:
-            raise WorkspaceError("SOURCE_ERROR", "repository url or files required")
-        work = var_dir / "app-clone"
-        return cls._from_url(repository.url, repository.ref, event, work)
+            ws = cls._from_files(repository.files, event, work)
+        else:
+            if not repository.url:
+                raise WorkspaceError("SOURCE_ERROR", "repository url or files required")
+            work = var_dir / "app-clone"
+            ws = cls._from_url(repository.url, repository.ref, event, work)
+        if install_deps:
+            cls._install_dependencies(work)
+        return ws
+
+    @staticmethod
+    def _install_dependencies(work: Path) -> None:
+        store = os.environ.get("APP_PNPM_STORE") or str(work.parent / "pnpm-store")
+        proc = subprocess.run(
+            [
+                "pnpm",
+                "install",
+                "--frozen-lockfile",
+                "--ignore-scripts",
+                "--prefer-offline",
+                "--store-dir",
+                store,
+            ],
+            cwd=work,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            env=_app_env(),
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise WorkspaceError("APPLICATION_SETUP_FAILED", (proc.stderr or proc.stdout)[-2000:])
 
     @classmethod
     def _from_files(cls, files: dict[str, str], event: SdkEvent, work: Path) -> "Workspace":
@@ -113,3 +149,23 @@ class Workspace:
             if target.is_file():
                 changed[path] = target.read_text(encoding="utf-8")
         return changed
+
+    def run_app_command(self, args: list[str], timeout_s: int = 300) -> tuple[int, str]:
+        """Run an application command in the copy with a clean env and a hard timeout."""
+        try:
+            proc = subprocess.run(
+                args,
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                env=_app_env(),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return (
+                124,
+                f"TIMEOUT after {timeout_s}s: {(exc.stdout or b'')[-1000:] if isinstance(exc.stdout, bytes) else (exc.stdout or '')}",
+            )
+        output = (proc.stdout + "\n" + proc.stderr)[-8000:]
+        return proc.returncode, output
