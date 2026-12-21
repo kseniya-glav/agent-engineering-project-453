@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -128,8 +129,9 @@ def run_workflow(
             return {"error": "STATE_INPUT_MISMATCH"}
 
     try:
+        model_instance = resolve_model(model)
         investigation = asyncio.run(
-            run_investigation(event, str(workspace.root), cfg, resolve_model(model))
+            run_investigation(event, str(workspace.root), cfg, model_instance)
         )
     except Exception as exc:  # noqa: BLE001
         return {"error": "INVESTIGATION_FAILED", "detail": str(exc)}
@@ -191,29 +193,111 @@ def run_workflow(
 
     # phase == "repair": investigation evidence is kept, the agent may write files
     from .regression import check_regression
+    from .verification import VerificationError, verify_app
 
     base = set(base_tests())
-    try:
-        repair = asyncio.run(
-            run_investigation(event, str(workspace.root), cfg, resolve_model(model), writable=True)
-        )
-    except Exception as exc:  # noqa: BLE001
-        return {"error": "REPAIR_FAILED", "detail": str(exc)}
-
-    result["repair"] = repair
-    changed = workspace.changed_files()
-    new_tests = [
-        p
-        for p in changed
-        if p.startswith("tests/") and p not in base and p.endswith((".ts", ".js", ".mjs", ".cjs"))
+    known_evidence = [
+        item
+        for item in (investigation.get("evidence") or [])
+        if isinstance(item, dict) and item.get("id")
     ]
-    if not new_tests:
-        result["stop"] = "REGRESSION_TEST_REQUIRED"
-        return result
+    from .models import Evidence as EvidenceModel
 
-    result["regression"] = check_regression(workspace, new_tests)
-    if not result["regression"]["failedOnBase"]:
-        result["stop"] = "REGRESSION_NOT_REPRODUCED"
-        return result
-    result["stop"] = "REPAIR_TEST_ONLY"
+    known = [EvidenceModel.model_validate(item) for item in known_evidence]
+
+    repair_attempts: list[dict[str, Any]] = []
+    result["repair"] = {"attempts": repair_attempts}
+    max_attempts = 3
+    feedback: str | None = None
+
+    while len(repair_attempts) < max_attempts:
+        try:
+            repair = asyncio.run(
+                run_investigation(
+                    event,
+                    str(workspace.root),
+                    cfg,
+                    model_instance,
+                    writable=True,
+                    initial_message=feedback,
+                    known_evidence=known,
+                    protected_tests=base,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"error": "REPAIR_FAILED", "detail": str(exc)}
+        repair_attempts.append(repair)
+
+        changed = workspace.changed_from_original()
+        new_tests = [
+            p
+            for p in changed
+            if p.startswith("tests/")
+            and p not in base
+            and p.endswith((".ts", ".js", ".mjs", ".cjs"))
+        ]
+        if not new_tests:
+            result["stop"] = "REGRESSION_TEST_REQUIRED"
+            result["repair"]["attempts"] = repair_attempts
+            return result
+
+        # Commit the candidate first: check_regression restores src/public to
+        # HEAD, and the commit keeps the patch through that restore.
+        result["localCommitSha"] = workspace.commit_candidate(
+            f"fix: {key}", [p for p in changed if p not in base]
+        )
+
+        result["regression"] = check_regression(workspace, new_tests)
+        if not result["regression"]["failedOnBase"]:
+            result["stop"] = "REGRESSION_NOT_REPRODUCED"
+            result["repair"]["attempts"] = repair_attempts
+            return result
+
+        code, output = workspace.run_app_command(["make", "test"], timeout_s=300)
+        if code == 0:
+            code, lint_output = workspace.run_app_command(["make", "lint"], timeout_s=300)
+            output = f"{output}\n{lint_output}"
+        result["checks"] = {"passed": code == 0, "output": output[-6000:]}
+        if code != 0:
+            if len(repair_attempts) >= max_attempts:
+                result["stop"] = "CHECKS_FAILED"
+                result["repair"]["attempts"] = repair_attempts
+                return result
+            feedback = (
+                "Your change did not pass the candidate checks. "
+                f"make test / make lint failed with output:\n{output[-4000:]}\n"
+                "Fix the code with write_file (formatting must satisfy oxfmt), "
+                "then the workflow will re-run the checks."
+            )
+            continue
+
+        try:
+            verification = verify_app(workspace, event.tags.route or "")
+        except VerificationError as exc:
+            result["verification"] = {
+                "error": exc.code,
+                "detail": exc.detail,
+            }
+            result["stop"] = exc.code if exc.code == "UNSUPPORTED_ROUTE" else "VERIFICATION_FAILED"
+            result["repair"]["attempts"] = repair_attempts
+            return result
+        result["verification"] = verification
+        if verification["passed"]:
+            result["stop"] = "VERIFIED_LOCAL"
+            result["repair"]["attempts"] = repair_attempts
+            return result
+        if len(repair_attempts) >= max_attempts:
+            result["stop"] = "VERIFICATION_FAILED"
+            result["repair"]["attempts"] = repair_attempts
+            return result
+        failed_checks = [c for c in verification["checks"] if not c["passed"]]
+        feedback = (
+            "The independent scenario check failed on the candidate: "
+            + json.dumps(failed_checks, ensure_ascii=False)
+            + "\nFix the code with write_file so all target and control requests pass, "
+            "then the workflow will re-run the checks."
+        )
+
+    result["stop"] = "CHECKS_FAILED"
+    result["repair"]["attempts"] = repair_attempts
     return result

@@ -22,7 +22,7 @@ def check_regression(
 ) -> dict[str, Any]:
     """Run new tests on the base revision: src/public restored, tests kept."""
     report_name = "var/regression-report.json"
-    _run_git(["checkout", "HEAD", "--", "src", "public"], workspace.root)
+    _run_git(["checkout", workspace.original_sha, "--", "src", "public"], workspace.root)
     try:
         code, output = workspace.run_app_command(
             [

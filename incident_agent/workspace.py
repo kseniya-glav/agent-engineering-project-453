@@ -35,6 +35,9 @@ class Workspace:
     def __init__(self, root: Path):
         self.root = root
         self.base_sha = _run_git(["rev-parse", "HEAD"], root)
+        # The original revision the copy was created from; stays fixed while
+        # candidate commits move HEAD forward.
+        self.original_sha = self.base_sha
 
     @classmethod
     def from_repository(
@@ -151,6 +154,44 @@ class Workspace:
             if target.is_file():
                 changed[path] = target.read_text(encoding="utf-8")
         return changed
+
+    def changed_from_original(self) -> dict[str, str]:
+        """Files differing from the original revision, including committed ones."""
+        proc = subprocess.run(
+            ["git", "diff", "--name-only", self.original_sha],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        paths = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        unstaged = self.changed_files()
+        result: dict[str, str] = {}
+        for path in paths + list(unstaged):
+            if path in result:
+                continue
+            target = self.root / path
+            if target.is_file():
+                result[path] = target.read_text(encoding="utf-8")
+        return result
+
+    def commit_candidate(self, message: str, paths: list[str]) -> str:
+        """Commit candidate changes so later src/public restores keep the patch."""
+        _run_git(["add", "--", *paths], self.root)
+        staged = subprocess.run(
+            ["git", "diff", "--cached", "--quiet"],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if staged.returncode == 0:
+            return self.base_sha  # nothing staged; keep base
+        _run_git(
+            ["-c", "user.email=agent@local", "-c", "user.name=agent", "commit", "-qm", message],
+            self.root,
+        )
+        return _run_git(["rev-parse", "HEAD"], self.root)
 
     def run_app_command(self, args: list[str], timeout_s: int = 300) -> tuple[int, str]:
         """Run an application command in the copy with a clean env and a hard timeout."""

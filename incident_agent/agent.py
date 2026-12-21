@@ -78,8 +78,15 @@ def build_investigator(
     config: Config,
     trace: Trace,
     writable: bool = False,
+    known_evidence: list[Evidence] | None = None,
+    protected_tests: set[str] | None = None,
 ) -> tuple[Agent, list[Evidence]]:
     evidence_store: list[Evidence] = [event_evidence(event)]
+    if known_evidence:
+        for item in known_evidence:
+            if all(existing.id != item.id for existing in evidence_store):
+                evidence_store.append(item)
+    protected = protected_tests or set()
     max_output = config.outputBytes
 
     @function_tool
@@ -188,14 +195,13 @@ def build_investigator(
         from pathlib import PurePosixPath
 
         parts = PurePosixPath(path).parts
-        existing_tests = {p for p in existing_test_paths(workspace_root)}
         if (
             not parts
             or parts[0] not in WRITABLE_ROOTS
             or ".." in parts
             or path.startswith("/")
             or path in PROTECTED_PATHS
-            or (parts[0] == "tests" and path in existing_tests)
+            or (parts[0] == "tests" and path in protected)
             or path.endswith(".yml")
             or path.endswith(".yaml")
         ):
@@ -248,6 +254,47 @@ def build_investigator(
         trace.add("run_checks", {}, result)
         return json.dumps(result, ensure_ascii=False)
 
+    @function_tool
+    def verify_app_tool() -> str:
+        """Run the independent user-scenario check: fresh server with clean data, control and target requests for the investigated route."""
+        if trace.tool_attempts >= config.maxToolCalls:
+            trace.budget_exceeded = True
+            result: dict[str, Any] = {"ok": False, "error": "TOOL_BUDGET"}
+            trace.add("verify_app", {}, result)
+            return json.dumps(result)
+        if not writable:
+            result = {"ok": False, "error": "TOOL_DENIED"}
+            trace.add("verify_app", {}, result)
+            return json.dumps(result)
+        from .verification import VerificationError, verify_app
+        from .workspace import Workspace
+
+        ws = Workspace.__new__(Workspace)
+        ws.root = __import__("pathlib").Path(workspace_root)
+        try:
+            verification = verify_app(ws, event.tags.route or "")
+        except VerificationError as exc:
+            code = (
+                exc.code
+                if exc.code in ("UNSUPPORTED_ROUTE", "VERIFICATION_FAILED")
+                else "VERIFICATION_FAILED"
+            )
+            result: dict[str, Any] = {"ok": False, "error": code, "detail": exc.detail}
+            trace.add("verify_app", {}, result)
+            return json.dumps(result)
+        ev = Evidence(
+            id=f"verification:{verification['runId']}", kind="verification", value=verification
+        )
+        if all(existing.id != ev.id for existing in evidence_store):
+            evidence_store.append(ev)
+        result = {
+            "ok": True,
+            "data": verification,
+            "evidence": [ev.model_dump()],
+        }
+        trace.add("verify_app", {}, result)
+        return json.dumps(result, ensure_ascii=False)
+
     instructions = (
         "You investigate one application error. "
         "First call read_event, then read the source files mentioned in the stacktrace "
@@ -267,11 +314,15 @@ def build_investigator(
             "version: create a new Vitest test in tests/ with write_file. The test must "
             "check the actual behavior (content of the result), not just HTTP 200. Connect "
             "the client URL building with the server request handling when relevant."
+            "\nWhen retrying after failed checks, fix the code or the test with write_file, "
+            "then ask for checks again via run_checks or verify_app. Code you write must "
+            "already satisfy the app formatter (oxfmt style), otherwise make lint fails. "
+            "Existing tests outside your own new test file must stay unchanged."
         )
     if config.system:
         instructions = f"{config.system}\n\n{instructions}"
 
-    tools: list[Any] = [read_event, read_file, list_files, write_file, run_checks]
+    tools: list[Any] = [read_event, read_file, list_files, write_file, run_checks, verify_app_tool]
 
     agent = Agent(
         name="incident-investigator",
@@ -334,9 +385,14 @@ async def run_investigation(
     config: Config,
     model: Any = None,
     writable: bool = False,
+    initial_message: str | None = None,
+    known_evidence: list[Evidence] | None = None,
+    protected_tests: set[str] | None = None,
 ) -> dict:
     trace = Trace()
-    agent, evidence_store = build_investigator(event, workspace_root, config, trace, writable)
+    agent, evidence_store = build_investigator(
+        event, workspace_root, config, trace, writable, known_evidence, protected_tests
+    )
     if model is not None:
         agent = agent.clone(model=model)
     from agents import RunConfig
@@ -350,7 +406,7 @@ async def run_investigation(
     try:
         result = await Runner.run(
             agent,
-            input="Investigate the error and produce the report.",
+            input=initial_message or "Investigate the error and produce the report.",
             run_config=run_config,
             max_turns=config.maxTurns,
         )

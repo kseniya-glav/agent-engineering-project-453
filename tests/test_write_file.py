@@ -81,7 +81,14 @@ async def test_overwrite_existing_test_denied(tmp_path: Path):
             },
         ]
     )
-    result = await run_investigation(EVENT, str(app), Config(maxTurns=2), model, writable=True)
+    result = await run_investigation(
+        EVENT,
+        str(app),
+        Config(maxTurns=2),
+        model,
+        writable=True,
+        protected_tests={"tests/existing.test.ts"},
+    )
     assert result["trace"][0]["result"]["error"] == "PATH_DENIED"
     assert (app / "tests" / "existing.test.ts").read_text() == original
 
