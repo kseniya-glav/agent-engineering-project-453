@@ -120,10 +120,16 @@ def run_workflow(
     }
 
     if phase == "investigate":
+        report = investigation.get("report") or {}
+        if investigation.get("validationErrors"):
+            result["stop"] = investigation["validationErrors"][-1]
+            return result
+        if report.get("decision") == "needs_context":
+            result["stop"] = "NEEDS_CONTEXT"
+            return result
         if github is None:
             result["stop"] = "INVESTIGATED"
             return result
-        report = investigation.get("report") or {}
         title = report.get("title") or f"Incident {key}"
         facts = report.get("facts") or []
         body_lines = [f"Incident key: `{key}`", "", "## Facts"]

@@ -40,7 +40,8 @@ async def check(request: Request) -> dict:
     operation = payload.get("operation")
     try:
         if operation == "ingest":
-            incidents, rejected = ingest_events(payload.get("events", ""))
+            filters = {k: payload[k] for k in ("runId", "release") if payload.get(k) is not None}
+            incidents, rejected = ingest_events(payload.get("events", ""), filters)
             return {"incidents": incidents, "rejected": rejected}
         if operation == "run":
             input_data = payload.get("input") or {}

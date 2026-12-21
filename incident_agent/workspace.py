@@ -85,12 +85,17 @@ class Workspace:
         return ws
 
     def read_file(self, path: str, from_line: int, to_line: int) -> list[str]:
-        target = (self.root / path).resolve()
-        if not str(target).startswith(str(self.root.resolve())):
+        target = self.root / path
+        if target.is_symlink():
             raise WorkspaceError("PATH_DENIED", path)
-        if not target.is_file():
+        resolved = target.resolve()
+        if not str(resolved).startswith(str(self.root.resolve())):
             raise WorkspaceError("PATH_DENIED", path)
-        lines = target.read_text(encoding="utf-8").splitlines()
+        if not resolved.is_file():
+            raise WorkspaceError("PATH_DENIED", path)
+        if Path(path).name.startswith(".env") or ".git" in Path(path).parts:
+            raise WorkspaceError("PATH_DENIED", path)
+        lines = resolved.read_text(encoding="utf-8").splitlines()
         return lines[from_line - 1 : to_line]
 
     def changed_files(self) -> dict[str, str]:

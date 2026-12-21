@@ -134,10 +134,14 @@ def incident_key(event: SdkEvent) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24]
 
 
-def ingest_events(events_jsonl: str) -> tuple[list[Incident], list[dict]]:
+def ingest_events(
+    events_jsonl: str, filters: dict[str, str] | None = None
+) -> tuple[list[Incident], list[dict]]:
     incidents: dict[str, Incident] = {}
     rejected: list[dict] = []
     seen_ids: set[str] = set()
+    run_id = (filters or {}).get("runId")
+    release = (filters or {}).get("release")
     for line_no, line in enumerate(events_jsonl.splitlines(), start=1):
         text = line.strip()
         if not text:
@@ -146,6 +150,10 @@ def ingest_events(events_jsonl: str) -> tuple[list[Incident], list[dict]]:
             event = SdkEvent.model_validate(json.loads(text))
         except Exception as exc:  # noqa: BLE001 — contract: broken lines go to rejected
             rejected.append({"line": line_no, "error": str(exc)})
+            continue
+        if run_id and event.tags.run_id != run_id:
+            continue
+        if release and event.release != release:
             continue
         if event.event_id in seen_ids:
             continue

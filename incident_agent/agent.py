@@ -14,6 +14,8 @@ from agents import (
 from pydantic import BaseModel, Field
 
 from .models import (
+    READABLE_FILES,
+    READABLE_ROOTS,
     Config,
     Evidence,
     SdkEvent,
@@ -135,20 +137,50 @@ def build_investigator(
             kind="source",
             value={"path": path, "from": from_line, "lines": lines},
         )
-        evidence_store.append(ev)
+        if all(existing.id != ev.id for existing in evidence_store):
+            evidence_store.append(ev)
         result = {"ok": True, "data": ev.value, "evidence": [ev.model_dump()]}
         trace.add("read_file", {"path": path, "from": from_line, "to": to_line}, result)
+        return json.dumps(result, ensure_ascii=False)
+
+    @function_tool
+    def list_files() -> str:
+        """List readable application files (sorted paths). No evidence is produced."""
+        if trace.tool_attempts >= config.maxToolCalls:
+            trace.budget_exceeded = True
+            result: dict[str, Any] = {"ok": False, "error": "TOOL_BUDGET"}
+            trace.add("list_files", {}, result)
+            return json.dumps(result)
+        from pathlib import Path
+
+        root = Path(workspace_root)
+        paths: list[str] = []
+        for name in READABLE_FILES:
+            if (root / name).is_file():
+                paths.append(name)
+        for subdir in READABLE_ROOTS:
+            base = root / subdir
+            if not base.is_dir():
+                continue
+            for item in base.rglob("*"):
+                if item.is_file() and not item.is_symlink():
+                    paths.append(item.relative_to(root).as_posix())
+        result = {"ok": True, "data": sorted(paths)}
+        trace.add("list_files", {}, result)
         return json.dumps(result, ensure_ascii=False)
 
     instructions = (
         "You investigate one application error. "
         "First call read_event, then read the source files mentioned in the stacktrace "
-        "with read_file. Finally answer with the investigation report.\n"
+        "with read_file. Use list_files to discover other application files if the "
+        "caller code is needed. Finally answer with the investigation report.\n"
         f"The incident key is fixed: {incident_key(event)}. Use it in the report.\n"
         "Every fact must reference evidence ids you actually received: the event id as "
         f"event:{event.event_id} and source ids like source:PATH:FROM-TO:HASH returned by tools.\n"
         "Report fields: incidentKey, title (<=200 chars), facts [{claim, refs}], "
-        "hypotheses [{claim, refs, check}], questions, action, decision=repair."
+        "hypotheses [{claim, refs, check}], questions, action, decision=repair.\n"
+        "If the provided material is not enough to explain the cause, set decision to "
+        "needs_context and list what is missing in questions."
     )
     if config.system:
         instructions = f"{config.system}\n\n{instructions}"
@@ -156,7 +188,7 @@ def build_investigator(
     agent = Agent(
         name="incident-investigator",
         instructions=instructions,
-        tools=[read_event, read_file],
+        tools=[read_event, read_file, list_files],
         output_type=Report,
     )
     return agent, evidence_store

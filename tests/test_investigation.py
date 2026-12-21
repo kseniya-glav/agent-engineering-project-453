@@ -89,3 +89,26 @@ async def test_valid_mock_report(workspace: Path):
     result = await run_investigation(EVENT, str(workspace), Config(maxTurns=2), model)
     source_ev = [e for e in result["evidence"] if e["kind"] == "source"]
     assert source_ev and source_ev[0]["id"].startswith("source:src/search.ts:1-")
+
+
+async def test_list_files_returns_sorted_readonly_paths(workspace: Path):
+    (workspace / "src").mkdir(exist_ok=True)
+    (workspace / "public").mkdir(exist_ok=True)
+    (workspace / "src" / "search.ts").write_text("export const search = () => [];\n")
+    (workspace / "src" / "server.ts").write_text("const server = 1;\n")
+    (workspace / "public" / "api.js").write_text("export const u = 1;\n")
+    (workspace / "Makefile").write_text("test:\n")
+    (workspace / ".env").write_text("SECRET=1\n")
+    model = ScriptedModel(
+        [
+            {"calls": [{"name": "list_files", "arguments": {}}]},
+        ]
+    )
+    result = await run_investigation(EVENT, str(workspace), Config(maxTurns=2), model)
+    listing = result["trace"][0]["result"]["data"]
+    assert listing == sorted(listing)
+    assert "Makefile" in listing
+    assert "src/search.ts" in listing
+    assert "public/api.js" in listing
+    assert ".env" not in listing
+    assert all(not e["id"].startswith("source:") for e in result["evidence"][1:])
