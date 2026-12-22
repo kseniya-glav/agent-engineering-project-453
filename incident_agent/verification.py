@@ -87,13 +87,18 @@ def verify_app(workspace: Workspace, route: str, run_id: str | None = None) -> d
     port = _free_port()
     base = f"http://127.0.0.1:{port}"
     data_dir = workspace.root.parent / f"verify-data-{rid}"
+    # The checked revision is the current commit of the copy: on the base it is
+    # the initial SHA, on the candidate it is the verified local commit.
+    checked_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=workspace.root, capture_output=True, text=True
+    ).stdout.strip()
     env = _app_env()
     env.update(
         {
             "HOST": "127.0.0.1",
             "PORT": str(port),
             "DATA_DIR": str(data_dir),
-            "RELEASE": workspace.base_sha,
+            "RELEASE": checked_sha,
             "RUN_ID": rid,
         }
     )
@@ -131,7 +136,7 @@ def verify_app(workspace: Workspace, route: str, run_id: str | None = None) -> d
         "passed": all(c["passed"] for c in checks),
         "targetPassed": len([c for c in targets if c["passed"]]) == 3 and len(targets) == 3,
         "controlsPassed": all(c["passed"] for c in controls),
-        "release": workspace.base_sha,
+        "release": checked_sha,
         "runId": rid,
         "errors": len([c for c in targets if not c["passed"]]),
         "successes": len([c for c in targets if c["passed"]]),
