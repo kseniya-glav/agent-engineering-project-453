@@ -253,9 +253,26 @@ def run_workflow(
 
     known = [EvidenceModel.model_validate(item) for item in known_evidence]
 
+    # Baseline: reproduce the original defect before any change (step 2 of the
+    # full flow) and check that the application's own tests pass (step 4).
+    try:
+        workspace.install_dependencies()
+    except WorkspaceError as exc:
+        return {"error": exc.code, "detail": exc.detail}
+    try:
+        result["baseline"] = verify_app(workspace, event.tags.route or "")
+    except VerificationError as exc:
+        return {"error": exc.code, "detail": exc.detail}
+    base_code, base_output = workspace.run_app_command(["make", "test"], timeout_s=300)
+    result["baselineChecks"] = {"passed": base_code == 0, "output": base_output[-2000:]}
+    if not result["baselineChecks"]["passed"]:
+        result["stop"] = "BASE_CHECKS_FAILED"
+        result["repair"] = {"attempts": []}
+        return result
+
     # The issue is opened before the repair: every later stop keeps it visible
     # in result.publication (prUrl stays undefined until the PR exists).
-    result["publication"] = {}
+    # dryRun publishes nothing: publication stays absent in the result.
     if github is not None and not dryRun:
         report = investigation.get("report") or {}
         title = report.get("title") or f"Incident {key}"
@@ -452,6 +469,8 @@ def _publish_and_ci(
         persist("repair", result["publication"])
         return result
     result["publication"] = {**issue, **publication}
+    result["treeSha"] = publication["treeSha"]
+    result["commitSha"] = publication["commitSha"]
     persist("repair", result["publication"])
 
     commit_sha = publication["commitSha"]
