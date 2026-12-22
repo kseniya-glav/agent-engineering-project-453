@@ -194,11 +194,16 @@ def open_or_update_pr(
         "/pulls",
         {"title": title, "head": branch, "base": base, "body": body},
     )
-    if resp.status_code == 422:
-        # Lost-response race: the PR may have been created already.
+    if resp.status_code in (402, 422, 500, 502, 503, 504):
+        # Lost-response race (fault 502) or a duplicate attempt: the write may
+        # have succeeded before the response was lost — check the real state.
         existing = find_pr_by_head(github, branch)
         if existing is not None:
-            return _pr_result(existing)
+            if resp.status_code != 422:
+                return _pr_result(existing)
+            # 422 without an existing PR: fall through to the error below.
+        elif resp.status_code != 422:
+            raise PublishError("GITHUB_ERROR", f"pulls: {resp.text[:300]}")
     if resp.status_code >= 400:
         raise PublishError("GITHUB_ERROR", f"pulls: {resp.text[:300]}")
     return _pr_result(resp.json())

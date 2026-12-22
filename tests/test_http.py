@@ -83,23 +83,18 @@ def test_unknown_operation_error(client):
 
 
 def test_publish_issue_operation_validation_and_denial(client):
-    event = {
-        "event_id": EVENT.event_id,
-        "release": EVENT.release,
-        "tags": {"route": "/api/search"},
-    }
+    """publish_issue takes report/evidence/incidentKey/github (no event field)."""
     source = {
         "id": "source:src/search.ts:1-2:abc",
         "kind": "source",
         "value": {"path": "src/search.ts", "from": 1, "lines": ["x", ""]},
     }
+    event_ref = "event:e1"
     report = {
         "incidentKey": "http-key-1",
         "title": "Search is broken",
-        "facts": [{"claim": "search 500s", "refs": [f"event:{EVENT.event_id}", source["id"]]}],
-        "hypotheses": [
-            {"claim": "param mismatch", "refs": [f"event:{EVENT.event_id}"], "check": "compare"}
-        ],
+        "facts": [{"claim": "search 500s", "refs": [event_ref, source["id"]]}],
+        "hypotheses": [{"claim": "param mismatch", "refs": [event_ref], "check": "compare"}],
         "questions": [],
         "action": "align parameter name",
         "decision": "repair",
@@ -108,12 +103,8 @@ def test_publish_issue_operation_validation_and_denial(client):
     def _payload(github):
         return {
             "operation": "publish_issue",
-            "event": event,
             "report": report,
-            "evidence": [
-                {"id": f"event:{EVENT.event_id}", "kind": "event", "value": event},
-                source,
-            ],
+            "evidence": [{"id": event_ref, "kind": "event", "value": {"event_id": "e1"}}, source],
             "incidentKey": "http-key-1",
             "github": github,
         }

@@ -62,5 +62,5 @@ async def test_source_ref_mismatch_blocks_before_anything(tmp_path: Path):
         github=None,
         phase="investigate",
     )
-    assert result["error"] == "SOURCE_REF_MISMATCH"
+    assert result["stop"] == "SOURCE_REF_MISMATCH"
     assert "investigation" not in result

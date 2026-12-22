@@ -155,6 +155,14 @@ def run_workflow(
     try:
         workspace = Workspace.from_repository(repository, event, var_dir)
     except WorkspaceError as exc:
+        if exc.code == "SOURCE_REF_MISMATCH":
+            # Contract: the run answer stays a normal result; the code goes to stop.
+            return {
+                "mode": "mock" if model.provider == "scripted" else "live",
+                "incidentKey": incident_key(event),
+                "stop": "SOURCE_REF_MISMATCH",
+                "detail": exc.detail,
+            }
         return {"error": exc.code, "detail": exc.detail}
 
     key = incident_key(event)

@@ -62,6 +62,7 @@ def test_needs_context_stops_without_issue(tmp_path: Path, monkeypatch):
         "decision": "needs_context",
     }
     replies = [
+        {"calls": [{"name": "read_event", "arguments": {}}]},
         {"calls": [{"name": "read_file", "arguments": {"path": "src/search.ts"}}]},
         {"report": report},
     ]
@@ -83,6 +84,7 @@ def test_unknown_evidence_does_not_publish(tmp_path: Path):
     app = _prepare_app(tmp_path)
     github = GithubConfig(repository="kseniya-glav/incident-lab", apiBase="http://127.0.0.1:8090")
     replies = [
+        {"calls": [{"name": "read_event", "arguments": {}}]},
         {"calls": [{"name": "read_file", "arguments": {"path": "src/search.ts"}}]},
         {
             "report": {

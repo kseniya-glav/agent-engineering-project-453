@@ -73,7 +73,8 @@ def _run(replies: list, tmp_path: Path) -> dict:
 def test_repair_writes_test_fixes_code_and_verifies(tmp_path: Path):
     event = _stand_event()
     replies = [
-        # investigation: read sources, then report
+        # investigation: read event and sources, then report
+        {"calls": [{"name": "read_event", "arguments": {}}]},
         {"calls": [{"name": "read_file", "arguments": {"path": "src/search.ts"}}]},
         {"calls": [{"name": "read_file", "arguments": {"path": "public/api.js"}}]},
         {"report": _report(event)},
@@ -128,7 +129,11 @@ def test_repair_writes_test_fixes_code_and_verifies(tmp_path: Path):
 @pytest.mark.skipif(not _stand_available(), reason="incident-lab-app stand is not available")
 def test_repair_without_new_test_required(tmp_path: Path):
     event = _stand_event()
-    replies = [{"report": _report(event, "No test")}]
+    replies = [
+        {"calls": [{"name": "read_event", "arguments": {}}]},
+        {"calls": [{"name": "read_file", "arguments": {"path": "public/api.js"}}]},
+        {"report": _report(event, "No test")},
+    ]
     result = _run(replies, tmp_path)
     assert result["stop"] == "REGRESSION_TEST_REQUIRED"
 
@@ -140,6 +145,7 @@ def test_repair_retry_after_verification_feedback(tmp_path: Path):
     event = _stand_event()
     replies = [
         # investigation
+        {"calls": [{"name": "read_event", "arguments": {}}]},
         {"calls": [{"name": "read_file", "arguments": {"path": "public/api.js"}}]},
         {"report": _report(event)},
         # attempt 1: regression test (unformatted) + fix -> lint fails -> feedback
@@ -193,6 +199,7 @@ def test_repair_checks_never_fixed_fails_with_journal(tmp_path: Path):
     event = _stand_event()
     UGLY_API = "export function searchUrl(term) {\n  return `/api/search?q=${encodeURIComponent(term)}`;\n}\n\n\n"
     replies = [
+        {"calls": [{"name": "read_event", "arguments": {}}]},
         {"calls": [{"name": "read_file", "arguments": {"path": "public/api.js"}}]},
         {"report": _report(event)},
     ]
@@ -242,6 +249,7 @@ describe("always green", () => {
 });
 """
     replies = [
+        {"calls": [{"name": "read_event", "arguments": {}}]},
         {"calls": [{"name": "read_file", "arguments": {"path": "public/api.js"}}]},
         {"report": _report(event)},
         {

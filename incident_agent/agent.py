@@ -81,7 +81,9 @@ def build_investigator(
     known_evidence: list[Evidence] | None = None,
     protected_tests: set[str] | None = None,
 ) -> tuple[Agent, list[Evidence]]:
-    evidence_store: list[Evidence] = [event_evidence(event)]
+    # evidence holds only what successful tool calls returned this stage;
+    # known_evidence from the investigation stays available to repair steps.
+    evidence_store: list[Evidence] = []
     if known_evidence:
         for item in known_evidence:
             if all(existing.id != item.id for existing in evidence_store):
@@ -97,11 +99,23 @@ def build_investigator(
             result = {"ok": False, "error": "TOOL_BUDGET"}
             trace.add("read_event", {}, result)
             return json.dumps(result)
+        ev = event_evidence(event)
+        if all(existing.id != ev.id for existing in evidence_store):
+            evidence_store.append(ev)
         result = {
             "ok": True,
             "data": event.model_dump(),
-            "evidence": [event_evidence(event).model_dump()],
+            "evidence": [ev.model_dump()],
         }
+        encoded = len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+        if encoded > max_output:
+            # Oversized answers are withheld entirely: no evidence from them.
+            evidence_store[:] = [e for e in evidence_store if e.id != ev.id]
+            result = {
+                "ok": False,
+                "error": "OUTPUT_LIMIT: request a narrower range",
+                "truncated": True,
+            }
         trace.add("read_event", {}, result)
         return json.dumps(result, ensure_ascii=False)
 
@@ -177,6 +191,13 @@ def build_investigator(
                 if item.is_file() and not item.is_symlink():
                     paths.append(item.relative_to(root).as_posix())
         result = {"ok": True, "data": sorted(paths)}
+        encoded = len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+        if encoded > max_output:
+            result = {
+                "ok": False,
+                "error": "OUTPUT_LIMIT: request a narrower range",
+                "truncated": True,
+            }
         trace.add("list_files", {}, result)
         return json.dumps(result, ensure_ascii=False)
 
@@ -405,26 +426,53 @@ async def run_investigation(
     validation_errors: list[str] = []
     model_calls = 0
     stop = "COMPLETE"
-    try:
-        result = await Runner.run(
-            agent,
-            input=initial_message or "Investigate the error and produce the report.",
-            run_config=run_config,
-            max_turns=config.maxTurns,
+    prompt = initial_message or "Investigate the error and produce the report."
+    # A rejected final report goes back to the model with the reason code and
+    # the available evidence ids; one retry, then the stage ends with the
+    # validation error in validationErrors (stop stays COMPLETE).
+    retries_left = 1
+    while True:
+        try:
+            result = await Runner.run(
+                agent,
+                input=prompt,
+                run_config=run_config,
+                max_turns=config.maxTurns,
+            )
+            model_calls += 1
+            report = result.final_output
+        except Exception as exc:  # noqa: BLE001 — SDK errors surface as stop reasons
+            if "EMPTY_MODEL_REPLY" in str(exc):
+                stop = "EMPTY_MODEL_REPLY"
+            elif "Max turns" in str(exc) or "max turns" in str(exc):
+                # The tool budget may be exhausted at the same turn: the tool
+                # denial result is recorded, so prefer TOOL_BUDGET then.
+                stop = "TOOL_BUDGET" if trace.budget_exceeded else "TURN_BUDGET"
+            elif model_calls >= config.maxModelCalls:
+                stop = "MODEL_BUDGET"
+            else:
+                stop = f"MODEL_ERROR: {exc}"
+            break
+        if trace.budget_exceeded:
+            stop = "TOOL_BUDGET"
+            break
+        if report is None or model_calls >= config.maxModelCalls:
+            if report is None:
+                stop = "EMPTY_MODEL_REPLY"
+            else:
+                stop = "MODEL_BUDGET"
+            break
+        validation_errors = validate_report(report, evidence_store, key, require_source=not writable)
+        if not validation_errors or retries_left == 0:
+            break
+        retries_left -= 1
+        reason = validation_errors[-1]
+        available_ids = [e.id for e in evidence_store]
+        prompt = (
+            f"Your report was rejected with {reason}. "
+            "Available evidence ids: " + ", ".join(available_ids) + ". "
+            "Answer with a corrected report referencing only these ids."
         )
-        model_calls += 1
-        report = result.final_output
-    except Exception as exc:  # noqa: BLE001 — SDK errors surface as stop reasons
-        if "EMPTY_MODEL_REPLY" in str(exc):
-            stop = "EMPTY_MODEL_REPLY"
-        elif "Max turns" in str(exc) or "max turns" in str(exc):
-            stop = "TURN_BUDGET"
-        else:
-            stop = f"MODEL_ERROR: {exc}"
-    if trace.budget_exceeded:
-        stop = "TOOL_BUDGET"
-    if report is not None and stop == "COMPLETE":
-        validation_errors = validate_report(report, evidence_store, key)
     return {
         "stop": stop,
         "report": report.model_dump() if report else None,

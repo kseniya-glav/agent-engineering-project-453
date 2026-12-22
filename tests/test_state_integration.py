@@ -36,6 +36,7 @@ def _prepare_app(tmp_path: Path) -> Path:
 
 def _replies():
     return [
+        {"calls": [{"name": "read_event", "arguments": {}}]},
         {"calls": [{"name": "read_file", "arguments": {"path": "src/search.ts"}}]},
         {
             "report": {
@@ -72,9 +73,9 @@ def test_dry_run_writes_nothing(tmp_path: Path):
     lines = (app / "src" / "search.ts").read_text().splitlines()
     sid = source_evidence_id("src/search.ts", 1, 80, lines)
     replies = _replies()
-    replies[1]["report"]["incidentKey"] = incident_key(EVENT)
-    replies[1]["report"]["facts"][0]["refs"] = [f"event:{EVENT.event_id}", sid]
-    replies[1]["report"]["hypotheses"][0]["refs"] = [sid]
+    replies[2]["report"]["incidentKey"] = incident_key(EVENT)
+    replies[2]["report"]["facts"][0]["refs"] = [f"event:{EVENT.event_id}", sid]
+    replies[2]["report"]["hypotheses"][0]["refs"] = [sid]
     state_path = tmp_path / "state.json"
     before = len(httpx.get(f"{FAKE}/__control/state", timeout=5).json().get("issues", []))
     result = run_workflow(
@@ -106,9 +107,9 @@ def test_repeat_run_reuses_one_issue(tmp_path: Path):
     lines = (app / "src" / "search.ts").read_text().splitlines()
     sid = source_evidence_id("src/search.ts", 1, 80, lines)
     replies = _replies()
-    replies[1]["report"]["incidentKey"] = incident_key(EVENT)
-    replies[1]["report"]["facts"][0]["refs"] = [f"event:{EVENT.event_id}", sid]
-    replies[1]["report"]["hypotheses"][0]["refs"] = [sid]
+    replies[2]["report"]["incidentKey"] = incident_key(EVENT)
+    replies[2]["report"]["facts"][0]["refs"] = [f"event:{EVENT.event_id}", sid]
+    replies[2]["report"]["hypotheses"][0]["refs"] = [sid]
     github = GithubConfig(repository="kseniya-glav/incident-lab", apiBase=FAKE)
     repo = Repository(url=str(app), ref=None)
     model = ModelConfig(provider="scripted", replies=replies)

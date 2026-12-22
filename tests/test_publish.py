@@ -101,6 +101,7 @@ def _run(replies: list, tmp_key_suffix: str = "", state_path: str | None = None)
 def _repair_replies(event: SdkEvent) -> list:
     return [
         # investigation
+        {"calls": [{"name": "read_event", "arguments": {}}]},
         {"calls": [{"name": "read_file", "arguments": {"path": "public/api.js"}}]},
         {"report": _report(event)},
         # repair: regression test + fix

@@ -109,18 +109,16 @@ async def investigate_operation(payload: dict[str, Any]) -> dict[str, Any]:
 def publish_issue_operation(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate the report and publish the GitHub issue."""
     from .agent import Report, validate_report
-    from .models import incident_key
     from .workflow import publish_issue
 
     github = GithubConfig.model_validate(payload["github"])
-    event = SdkEvent.model_validate(payload["event"])
     evidence_raw = payload.get("evidence") or []
 
     from .models import Evidence
 
     evidence = [Evidence.model_validate(item) for item in evidence_raw]
     report = Report.model_validate(payload["report"]) if payload.get("report") else None
-    key = payload.get("incidentKey") or incident_key(event)
+    key = payload.get("incidentKey") or ""
     errors = validate_report(report, evidence, key)
     if errors:
         return {"error": errors[-1], "validationErrors": errors}
