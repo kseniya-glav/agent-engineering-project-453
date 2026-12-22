@@ -428,8 +428,8 @@ async def run_investigation(
     stop = "COMPLETE"
     prompt = initial_message or "Investigate the error and produce the report."
     # A rejected final report goes back to the model with the reason code and
-    # the available evidence ids; one retry, then the stage ends with the
-    # validation error in validationErrors (stop stays COMPLETE).
+    # the available evidence ids; every rejection is recorded in
+    # validationErrors, one retry, then the stage ends with the last code.
     retries_left = 1
     while True:
         try:
@@ -462,13 +462,14 @@ async def run_investigation(
             else:
                 stop = "MODEL_BUDGET"
             break
-        validation_errors = validate_report(
-            report, evidence_store, key, require_source=not writable
-        )
-        if not validation_errors or retries_left == 0:
+        errors = validate_report(report, evidence_store, key, require_source=not writable)
+        if errors:
+            validation_errors.extend(errors)
+            report = None
+        if not errors or retries_left == 0:
             break
         retries_left -= 1
-        reason = validation_errors[-1]
+        reason = errors[-1]
         available_ids = [e.id for e in evidence_store]
         prompt = (
             f"Your report was rejected with {reason}. "

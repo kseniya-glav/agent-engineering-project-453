@@ -253,6 +253,24 @@ def run_workflow(
 
     known = [EvidenceModel.model_validate(item) for item in known_evidence]
 
+    # The issue is opened before the repair: every later stop keeps it visible
+    # in result.publication (prUrl stays undefined until the PR exists).
+    result["publication"] = {}
+    if github is not None and not dryRun:
+        report = investigation.get("report") or {}
+        title = report.get("title") or f"Incident {key}"
+        facts = report.get("facts") or []
+        body_lines = [f"Incident key: `{key}`", "", "## Facts"]
+        for fact in facts:
+            body_lines.append(f"- {fact.get('claim')} ({', '.join(fact.get('refs', []))})")
+        issue = publish_issue(github, key, title, "\n".join(body_lines))
+        result["publication"] = issue
+        persist("repair", issue)
+        if "error" in issue:
+            result["stop"] = issue["error"]
+            result["repair"] = {"attempts": []}
+            return result
+
     repair_attempts: list[dict[str, Any]] = []
     result["repair"] = {"attempts": repair_attempts}
     max_attempts = 3
@@ -425,7 +443,12 @@ def _publish_and_ci(
     except PublishError as exc:
         result["stop"] = exc.code
         result["repair"] = {"attempts": repair_attempts}
-        result["publication"] = {"error": exc.code, "detail": exc.detail}
+        # Keep the issue fields; the publish error lands in detail only.
+        result["publication"] = {
+            **issue,
+            "error": exc.code,
+            "detail": exc.detail,
+        }
         persist("repair", result["publication"])
         return result
     result["publication"] = {**issue, **publication}
