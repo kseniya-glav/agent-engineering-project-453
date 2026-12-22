@@ -46,7 +46,7 @@ class Workspace:
         var_dir.mkdir(parents=True, exist_ok=True)
         if repository.files is not None:
             work = var_dir / "app-copy"
-            ws = cls._from_files(repository.files, event, work)
+            ws = cls._from_files(repository.files, event, work, ref=repository.ref)
         else:
             if not repository.url:
                 raise WorkspaceError("SOURCE_ERROR", "repository url or files required")
@@ -82,7 +82,9 @@ class Workspace:
             raise WorkspaceError("APPLICATION_SETUP_FAILED", (proc.stderr or proc.stdout)[-2000:])
 
     @classmethod
-    def _from_files(cls, files: dict[str, str], event: SdkEvent, work: Path) -> "Workspace":
+    def _from_files(
+        cls, files: dict[str, str], event: SdkEvent, work: Path, ref: str | None = None
+    ) -> "Workspace":
         if work.exists():
             import shutil
 
@@ -102,8 +104,10 @@ class Workspace:
         _run_git(["add", "-A"], work)
         _run_git(["commit", "-qm", "baseline"], work)
         ws = cls(work)
-        if event.release and ws.base_sha != event.release:
-            raise WorkspaceError("SOURCE_REF_MISMATCH", f"{ws.base_sha} != {event.release}")
+        # In files mode `ref` denotes the source revision set and must match
+        # event.release; the freshly created base SHA is unrelated to either.
+        if ref and event.release and ref != event.release:
+            raise WorkspaceError("SOURCE_REF_MISMATCH", f"{ref} != {event.release}")
         return ws
 
     @classmethod
@@ -121,6 +125,7 @@ class Workspace:
         if ref:
             _run_git(["checkout", "-q", ref], work)
         ws = cls(work)
+        # In url mode the cloned SHA itself must match event.release.
         if event.release and ws.base_sha != event.release:
             raise WorkspaceError("SOURCE_REF_MISMATCH", f"{ws.base_sha} != {event.release}")
         return ws
@@ -141,7 +146,7 @@ class Workspace:
 
     def changed_files(self) -> dict[str, str]:
         proc = subprocess.run(
-            ["git", "status", "--porcelain"],
+            ["git", "status", "--porcelain", "-uall"],
             cwd=self.root,
             capture_output=True,
             text=True,

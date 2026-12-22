@@ -22,6 +22,15 @@ RUN uv sync --frozen --all-extras
 
 RUN make -n start >/dev/null && uv run python -c "import incident_agent.http" && node --version && pnpm --version
 
+# incident-lab app dependencies: vendored manifest + lockfile, store seeded at
+# build time so the app copy installs offline (contract: APP_PNPM_STORE).
+COPY vendor/incident-lab/package.json vendor/incident-lab/pnpm-lock.yaml /opt/incident-manifest/
+RUN mkdir -p /opt/incident-pnpm-store \
+    && cd /opt/incident-manifest \
+    && pnpm install --frozen-lockfile --ignore-scripts --store-dir /opt/incident-pnpm-store
+
+ENV APP_PNPM_STORE=/opt/incident-pnpm-store
+
 EXPOSE 8080
 
 HEALTHCHECK --interval=5s --timeout=3s --start-period=15s --retries=12 CMD curl -f http://localhost:${PORT:-8080}/health || exit 1

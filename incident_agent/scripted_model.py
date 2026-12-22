@@ -30,15 +30,18 @@ class ScriptedModel(Model):
         self.index += 1
         self.turn += 1
         if step.get("calls"):
-            first = step["calls"][0]
-            call = ResponseFunctionToolCall(
-                type="function_call",
-                call_id=f"scripted-{self.turn}",
-                name=first["name"],
-                arguments=json.dumps(first.get("arguments", {})),
-                status="completed",
-            )
-            return ModelResponse(output=[call], usage=Usage(), response_id=None)
+            output = []
+            for i, item in enumerate(step["calls"]):
+                output.append(
+                    ResponseFunctionToolCall(
+                        type="function_call",
+                        call_id=f"scripted-{self.turn}-{i}",
+                        name=item["name"],
+                        arguments=json.dumps(item.get("arguments", {})),
+                        status="completed",
+                    )
+                )
+            return ModelResponse(output=output, usage=Usage(), response_id=None)
         report = step.get("report")
         if not report:
             raise RuntimeError("EMPTY_MODEL_REPLY")

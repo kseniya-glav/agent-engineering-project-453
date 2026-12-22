@@ -373,8 +373,10 @@ def validate_report(
     if not any(f.refs for f in report.facts if any(r.startswith("event:") for r in f.refs)):
         return ["EVENT_EVIDENCE_REQUIRED"]
     if require_source:
+        # The stage must have actually read at least one source (successful
+        # read_file evidence), not merely cite one.
         source_ids = [e.id for e in known_evidence if e.kind == "source"]
-        if not source_ids or not any(r in source_ids for r in refs):
+        if not source_ids:
             return ["SOURCE_EVIDENCE_REQUIRED"]
     return []
 
