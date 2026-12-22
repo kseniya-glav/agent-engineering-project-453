@@ -462,7 +462,9 @@ async def run_investigation(
             else:
                 stop = "MODEL_BUDGET"
             break
-        validation_errors = validate_report(report, evidence_store, key, require_source=not writable)
+        validation_errors = validate_report(
+            report, evidence_store, key, require_source=not writable
+        )
         if not validation_errors or retries_left == 0:
             break
         retries_left -= 1
